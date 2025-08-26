@@ -5,14 +5,6 @@ requires = [
     "wheel",
     "extension-helpers",
     "numpy>=1.25",
-    "cython",
-    "ipympl",
-    "ipywidgets",
-    "matplotlib",
-    "pyvista",
-    "pyvistaqt",
-    "pyqt5",
-    "qtrangeslider"
 ]
 build-backend = "setuptools.build_meta"
 
@@ -22,8 +14,23 @@ description = "Automatic Model Suff"
 readme = "README.rst"
 requires-python = ">=3.10"
 license = { file = "licenses/LICENSE.rst", content-type = "text/plain" }
-dependencies = ["sunpy[all]"]
+dependencies = ["sunpy[all]",
+    "numpy>=1.25",
+    "ipympl",
+    "ipywidgets",
+    "matplotlib",
+    "pyvista",
+    "pyvistaqt",
+    "pyqt5",
+    "scipy",
+    "pyAMaFiL",
+    "typer",
+]
 dynamic = ["version"]
+
+[project.scripts]
+pyampp = "pyampp.gxbox.gxampp:app"
+gxbox = "pyampp.gxbox.gxbox_factory:app"
 
 [project.optional-dependencies]
 tests = [

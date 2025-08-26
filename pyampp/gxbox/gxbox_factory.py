@@ -1,455 +1,43 @@
 import itertools
+import locale
+import pickle
+from pathlib import Path
+
 import astropy.units as u
-import astropy.time
-import numpy as np
+import matplotlib.colors as mcolors
 import matplotlib.pyplot as plt
-from sunpy.map import Map, make_fitswcs_header, all_pixel_indices_from_map, coordinate_is_on_solar_disk
-import sunpy.sun.constants
+import numpy as np
+from PyQt5.QtWidgets import QApplication, QComboBox, QCheckBox, QFileDialog, QGroupBox, QHBoxLayout, QLabel, QLineEdit, \
+    QMainWindow, \
+    QPushButton, QVBoxLayout, QWidget
+from PyQt5 import uic
+
 from astropy.coordinates import SkyCoord
-from sunpy.coordinates import Heliocentric, Helioprojective, get_earth, HeliographicStonyhurst, HeliographicCarrington, \
-    sun
-from datetime import datetime, timedelta
-import os
-import glob
-from pyampp.util.config import *
-from pyampp.data import downloader
-from pyampp.gxbox.boxutils import hmi_disambig, hmi_b2ptr
-import sys
-from PyQt5.QtWidgets import QApplication, QMainWindow, QVBoxLayout, QHBoxLayout, QWidget, QComboBox, QLabel, \
-    QPushButton, QSlider, QLineEdit, QCheckBox, QMessageBox
-from PyQt5.QtCore import Qt
+from astropy.time import Time
+from matplotlib import colormaps as mplcmaps
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.backends.backend_qt5agg import NavigationToolbar2QT as NavigationToolbar
-import argparse
-from astropy.time import Time
-from pathlib import Path
-import locale
-from streamtracer import StreamTracer, VectorGrid
-import pyampp
-from pyampp.util.lff import mf_lfff
-from pyampp.util.MagFieldWrapper import MagFieldWrapper
-from pyampp.util.radio import GXRadioImageComputing
-import pickle
-import pyvista as pv
-from pyvistaqt import BackgroundPlotter
-import pyvista as pv
-from pyvistaqt import QtInteractor
-from sunkit_pyvista import SunpyPlotter
+from pyAMaFiL.mag_field_proc import MagFieldProcessor
+from pyAMaFiL.mag_field_lin_fff import MagFieldLinFFF
+from sunpy.coordinates import Heliocentric, HeliographicStonyhurst, Helioprojective, get_earth
+from sunpy.map import Map, coordinate_is_on_solar_disk, make_fitswcs_header
 
-base_dir = Path(pyampp.__file__).parent
-nlfff_libpath = Path(base_dir / 'lib' / 'nlfff' / 'binaries' / 'WWNLFFFReconstruction.so').resolve()
-radio_libpath = Path(base_dir / 'lib' / 'grff' / 'binaries' / 'RenderGRFF.so').resolve()
+import pyampp
+from pyampp.data import downloader
+from pyampp.gxbox.boxutils import hmi_b2ptr, hmi_disambig, read_b3d_h5
+from pyampp.gxbox.magfield_viewer import MagFieldViewer
+from pyampp.util.config import *
+
+import typer
+from typing import Tuple, Optional
+
+app = typer.Typer(help="Run GxBox with specified parameters.")
 
 os.environ['OMP_NUM_THREADS'] = '16'  # number of parallel threads
 locale.setlocale(locale.LC_ALL, "C");
 
-import pyvista as pv
-from pyvistaqt import BackgroundPlotter
-from PyQt5.QtWidgets import QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton
-import numpy as np
 
-
-class MagneticFieldVisualizer(BackgroundPlotter):
-    '''
-    A class to visualize the magnetic field of a box using PyVista. It inherits from the BackgroundPlotter class.
-    '''
-
-    def __init__(self, box, parent=None, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.box = box
-        self.parent = parent
-        self.updating = False  # Flag to avoid recursion
-        self.sphere_actor = None
-        self.plane_actor = None
-        self.bottom_slice_actor = None
-        self.streamlines_actor = None
-        self.sphere_visible = True
-        self.plane_visible = True
-        self.scalar = 'bz'
-        self.previous_params = {}
-        self.previous_valid_values = {}
-        self.scalar_selector = None
-        self.center_x_input = None
-        self.center_y_input = None
-        self.center_z_input = None
-        self.radius_input = None
-        self.n_points_input = None
-        self.slice_z_input = None
-        self.vmin_input = None
-        self.vmax_input = None
-        self.update_button = None
-        self.send_button = None
-        self.sphere_checkbox = None
-        self.add_widgets_to_window()
-        self.app_window.setWindowTitle("GxBox 3D viewer")
-
-    def add_widgets_to_window(self):
-        # Get the central widget's layout
-        central_widget = self.app_window.centralWidget()
-        layout = central_widget.layout()
-
-        if layout is None:
-            layout = QVBoxLayout()
-            central_widget.setLayout(layout)
-
-        # Add widgets to the layout
-        scalar_control_layout = QHBoxLayout()
-        scalar_label = QLabel("Select Scalar:")
-        self.scalar_selector = QComboBox()
-        self.scalar_selector.addItems(['bx', 'by', 'bz'])
-        self.scalar_selector.setCurrentText(self.scalar)
-        self.scalar_selector.currentTextChanged.connect(self.update_plot)
-        scalar_control_layout.addWidget(scalar_label)
-        scalar_control_layout.addWidget(self.scalar_selector)
-        layout.addLayout(scalar_control_layout)
-
-        sphere_control_layout = QHBoxLayout()
-        center_label = QLabel("Center (x, y, z):")
-        self.center_x_input = QLineEdit(f"{np.mean(self.box.grid_coords['x'].value):.2f}")
-        self.center_y_input = QLineEdit(f"{np.mean(self.box.grid_coords['y'].value):.2f}")
-        self.center_z_input = QLineEdit(
-            f"{np.min(self.box.grid_coords['z'].value) + self.box.grid_coords['z'].value.ptp() * 0.1:.2f}")
-        self.center_x_input.returnPressed.connect(self.update_sphere)
-        self.center_y_input.returnPressed.connect(self.update_sphere)
-        self.center_z_input.returnPressed.connect(self.update_sphere)
-        sphere_control_layout.addWidget(center_label)
-        sphere_control_layout.addWidget(self.center_x_input)
-        sphere_control_layout.addWidget(self.center_y_input)
-        sphere_control_layout.addWidget(self.center_z_input)
-
-        radius_label = QLabel("Seed Radius [Mm]:")
-        self.radius_input = QLineEdit(
-            f"{min(self.box.grid_coords['x'].value.ptp(), self.box.grid_coords['y'].value.ptp(), self.box.grid_coords['z'].value.ptp()) * 0.05:.2f}")
-        self.radius_input.returnPressed.connect(self.update_sphere)
-        sphere_control_layout.addWidget(radius_label)
-        sphere_control_layout.addWidget(self.radius_input)
-
-        n_points_label = QLabel("Number of Seeds:")
-        self.n_points_input = QLineEdit("10")
-        self.n_points_input.returnPressed.connect(self.update_sphere)
-        sphere_control_layout.addWidget(n_points_label)
-        sphere_control_layout.addWidget(self.n_points_input)
-        layout.addLayout(sphere_control_layout)
-
-        slice_vmin_vmax_layout = QHBoxLayout()
-        slice_z_label = QLabel("Slice Z [Mm]:")
-        self.slice_z_input = QLineEdit(
-            f"{np.min(self.box.grid_coords['z'].value) + self.box.grid_coords['z'].value.ptp() * 0.01:.2f}")
-        self.slice_z_input.returnPressed.connect(self.update_plot)
-        slice_vmin_vmax_layout.addWidget(slice_z_label)
-        slice_vmin_vmax_layout.addWidget(self.slice_z_input)
-
-        vmin_label = QLabel("Vmin:")
-        self.vmin_input = QLineEdit("-1000")
-        self.vmin_input.returnPressed.connect(self.update_plot)
-        slice_vmin_vmax_layout.addWidget(vmin_label)
-        slice_vmin_vmax_layout.addWidget(self.vmin_input)
-
-        vmax_label = QLabel("Vmax:")
-        self.vmax_input = QLineEdit("1000")
-        self.vmax_input.returnPressed.connect(self.update_plot)
-        slice_vmin_vmax_layout.addWidget(vmax_label)
-        slice_vmin_vmax_layout.addWidget(self.vmax_input)
-        layout.addLayout(slice_vmin_vmax_layout)
-
-        action_layout = QHBoxLayout()
-        self.update_button = QPushButton("Update")
-        self.update_button.clicked.connect(self.update_plot)
-        action_layout.addWidget(self.update_button)
-
-        self.send_button = QPushButton("Send Streamlines")
-        self.send_button.clicked.connect(self.send_streamlines)
-        action_layout.addWidget(self.send_button)
-
-        self.sphere_checkbox = QCheckBox("Show Sphere")
-        self.sphere_checkbox.setChecked(True)
-        self.sphere_checkbox.stateChanged.connect(self.toggle_sphere_visibility)
-        action_layout.addWidget(self.sphere_checkbox)
-
-        self.plane_checkbox = QCheckBox("Show Plane")
-        self.plane_checkbox.setChecked(True)
-        self.plane_checkbox.stateChanged.connect(self.toggle_plane_visibility)
-        action_layout.addWidget(self.plane_checkbox)
-        layout.addLayout(action_layout)
-
-        self.show_plot()
-        self.show_axes_all()
-        self.view_isometric()
-        self.plane_checkbox.setChecked(False)
-
-    def validate_input(self, widget, min_val, max_val, original_value, to_int=False, paired_widget=None,
-                       paired_type=None):
-        ''''
-        Validates the input of a QLineEdit widget and returns the value if it is valid. If the input is invalid, a warning message is displayed and the original value is restored.
-        :param widget: QLineEdit, the widget to validate.
-        :param min_val: float, the minimum valid value.
-        :param max_val: float, the maximum valid value.
-        :param original_value: float, the original value of the widget.
-        :param to_int: bool, whether to convert the value to an integer.
-        :param paired_widget: QLineEdit, the paired widget to compare the value with.
-        :param paired_type: str, the type of comparison to perform with the paired widget.
-        :return: float, the valid value.
-        '''
-        try:
-            value = float(widget.text())
-            if not min_val <= value <= max_val:
-                original_value = np.ceil((min_val) * 100) / 100 if value < min_val else np.floor((max_val) * 100) / 100
-                raise ValueError
-
-            if paired_widget:
-                paired_value = float(paired_widget.text())
-                if paired_type == 'vmin' and value >= paired_value:
-                    raise ValueError
-                if paired_type == 'vmax' and value <= paired_value:
-                    raise ValueError
-
-            if to_int:
-                value = int(value)
-
-            self.previous_valid_values[widget] = value
-            return value
-        except ValueError:
-            if paired_type == 'vmin':
-                QMessageBox.warning(self, "Invalid Input",
-                                    f"Please enter a number between {min_val:.3f} and {max_val:.3f} that is less than the corresponding max value.")
-            elif paired_type == 'vmax':
-                QMessageBox.warning(self, "Invalid Input",
-                                    f"Please enter a number between {min_val:.3f} and {max_val:.3f} that is greater than the corresponding min value.")
-            else:
-                QMessageBox.warning(self, "Invalid Input",
-                                    f"Please enter a number between {min_val:.3f} and {max_val:.3f}.")
-
-            widget.setText(str(original_value))
-            return original_value
-
-    def show_plot(self):
-        x = self.box.grid_coords['x'].value
-        y = self.box.grid_coords['y'].value
-        z = self.box.grid_coords['z'].value
-
-        bx = self.box.b3d['nlfff']['bx']
-        by = self.box.b3d['nlfff']['by']
-        bz = self.box.b3d['nlfff']['bz']
-        vectors = np.c_[bx.ravel(order='F'), by.ravel(order='F'), bz.ravel(order='F')]
-
-        self.grid = pv.ImageData()
-        self.grid.dimensions = (len(x), len(y), len(z))
-        self.grid.spacing = (x[1] - x[0], y[1] - y[0], z[1] - z[0])
-        self.grid.origin = (x.min(), y.min(), z.min())
-        self.grid['vectors'] = vectors
-        self.grid['bx'] = bx.ravel(order='F')
-        self.grid['by'] = by.ravel(order='F')
-        self.grid['bz'] = bz.ravel(order='F')
-
-        self.previous_valid_values = {
-            self.center_x_input: float(self.center_x_input.text()),
-            self.center_y_input: float(self.center_y_input.text()),
-            self.center_z_input: float(self.center_z_input.text()),
-            self.radius_input: float(self.radius_input.text()),
-            self.slice_z_input: float(self.slice_z_input.text()),
-            self.n_points_input: int(self.n_points_input.text()),
-            self.vmin_input: float(self.vmin_input.text()),
-            self.vmax_input: float(self.vmax_input.text())
-        }
-
-        self.update_plot()
-
-    def update_plot(self):
-        if self.updating:  # Check if already updating
-            return
-
-        self.updating = True  # Set the flag
-
-        x = self.box.grid_coords['x'].value
-        y = self.box.grid_coords['y'].value
-        z = self.box.grid_coords['z'].value
-
-        xmin, xmax = x.min(), x.max()
-        ymin, ymax = y.min(), y.max()
-        zmin, zmax = z.min(), z.max()
-
-        # Get current parameters
-        center_x = self.validate_input(self.center_x_input, xmin, xmax, self.previous_valid_values[self.center_x_input])
-        center_y = self.validate_input(self.center_y_input, ymin, ymax, self.previous_valid_values[self.center_y_input])
-        center_z = self.validate_input(self.center_z_input, zmin, zmax, self.previous_valid_values[self.center_z_input])
-        radius = self.validate_input(self.radius_input, 0, min(x.ptp(), y.ptp(), z.ptp()),
-                                     self.previous_valid_values[self.radius_input])
-        slice_z = self.validate_input(self.slice_z_input, zmin, zmax, self.previous_valid_values[self.slice_z_input])
-        n_points = self.validate_input(self.n_points_input, 1, 500, self.previous_valid_values[self.n_points_input],
-                                       to_int=True)
-
-        vmin = self.validate_input(self.vmin_input, -5e4, 5e4, self.previous_valid_values[self.vmin_input],
-                                   paired_widget=self.vmax_input, paired_type='vmin')
-        vmax = self.validate_input(self.vmax_input, -5e4, 5e4, self.previous_valid_values[self.vmax_input],
-                                   paired_widget=self.vmin_input, paired_type='vmax')
-
-        scalar = self.scalar_selector.currentText()
-        sphere_visible = self.sphere_visible
-        plane_visible = self.plane_visible
-
-        # Create a dictionary of current parameters
-        current_params = {
-            "center_x": center_x,
-            "center_y": center_y,
-            "center_z": center_z,
-            "radius": radius,
-            "slice_z": slice_z,
-            "n_points": n_points,
-            "vmin": vmin,
-            "vmax": vmax,
-            "scalar": scalar,
-            "sphere_visible": sphere_visible,
-            "plane_visible": plane_visible
-        }
-
-        # Check if parameters have changed
-        if current_params == self.previous_params:
-            self.updating = False  # Reset the flag
-            return
-
-        # Update only relevant objects based on parameter changes
-        if current_params['slice_z'] != self.previous_params.get('slice_z') or \
-                current_params['scalar'] != self.previous_params.get('scalar') or \
-                current_params['vmin'] != self.previous_params.get('vmin') or \
-                current_params['vmax'] != self.previous_params.get('vmax'):
-            self.update_slice(current_params['slice_z'], current_params['scalar'], current_params['vmin'],
-                              current_params['vmax'])
-
-        if current_params['center_x'] != self.previous_params.get('center_x') or \
-                current_params['center_y'] != self.previous_params.get('center_y') or \
-                current_params['center_z'] != self.previous_params.get('center_z') or \
-                current_params['radius'] != self.previous_params.get('radius') or \
-                current_params['n_points'] != self.previous_params.get('n_points'):
-            self.update_streamlines(current_params['center_x'], current_params['center_y'], current_params['center_z'],
-                                    current_params['radius'], current_params['n_points'])
-
-        if current_params['sphere_visible'] != self.previous_params.get('sphere_visible'):
-            self.update_sphere_visibility(current_params['sphere_visible'])
-
-        if current_params['plane_visible'] != self.previous_params.get('plane_visible'):
-            self.update_plane_visibility(current_params['plane_visible'])
-
-        # Update previous parameters
-        self.previous_params = current_params
-
-        # self.plotter.show()
-        self.updating = False  # Reset the flag
-
-    def update_slice(self, slice_z, scalar, vmin, vmax):
-        new_slice = self.grid.slice(normal='z', origin=(self.grid.origin[0], self.grid.origin[1], slice_z))
-        if self.bottom_slice_actor is None:
-            self.bottom_slice_actor = self.add_mesh(new_slice, scalars=scalar, clim=(vmin, vmax), show_edges=False,
-                                                    cmap='gray', pickable=False, show_scalar_bar=False)
-        else:
-            self.remove_actor(self.bottom_slice_actor)
-            self.bottom_slice_actor = self.add_mesh(new_slice, scalars=scalar, clim=(vmin, vmax), show_edges=False,
-                                                    cmap='gray', pickable=False, reset_camera=False,
-                                                    show_scalar_bar=False)
-
-    def update_streamlines(self, center_x, center_y, center_z, radius, n_points):
-        new_streamlines = self.grid.streamlines(vectors='vectors', source_center=(center_x, center_y, center_z),
-                                                source_radius=radius, n_points=n_points, integration_direction='both',
-                                                max_time=5000, progress_bar=True)
-        if new_streamlines.n_points > 0:
-            if self.streamlines_actor is None:
-                self.streamlines_actor = self.add_mesh(new_streamlines.tube(radius=0.1), pickable=False,
-                                                       show_scalar_bar=False)
-            else:
-                self.remove_actor(self.streamlines_actor)
-                self.streamlines_actor = self.add_mesh(new_streamlines.tube(radius=0.1), pickable=False,
-                                                       reset_camera=False, show_scalar_bar=False)
-        else:
-            print("No streamlines generated.")
-
-    def update_sphere(self):
-        if self.sphere_actor is not None:
-            self.sphere_actor.SetCenter([float(self.center_x_input.text()), float(self.center_y_input.text()),
-                                         float(self.center_z_input.text())])
-            self.sphere_actor.SetRadius(float(self.radius_input.text()))
-            self.update_plot()
-
-    def update_sphere_visibility(self, sphere_visible):
-        if sphere_visible:
-            if self.sphere_actor is None:
-                center_x = float(self.center_x_input.text())
-                center_y = float(self.center_y_input.text())
-                center_z = float(self.center_z_input.text())
-                radius = float(self.radius_input.text())
-                self.sphere_actor = self.add_sphere_widget(self.on_sphere_moved,
-                                                           center=(center_x, center_y, center_z),
-                                                           radius=radius, theta_resolution=18, phi_resolution=18,
-                                                           style='wireframe')
-            else:
-                self.sphere_actor.On()
-        else:
-            if self.sphere_actor is not None:
-                self.sphere_actor.Off()
-
-    def on_sphere_moved(self, center):
-        self.center_x_input.setText(f"{center[0]:.2f}")
-        self.center_y_input.setText(f"{center[1]:.2f}")
-        self.center_z_input.setText(f"{center[2]:.2f}")
-        self.update_sphere()
-
-    def toggle_sphere_visibility(self, state):
-        self.sphere_visible = state == Qt.Checked
-        self.update_plot()
-
-    def update_plane(self):
-        if self.plane_actor is not None:
-            origin = self.box.grid_coords['x'].value.ptp() / 2, self.box.grid_coords['y'].value.ptp() / 2
-            slice_z = float(self.slice_z_input.text())
-            self.plane_actor.SetOrigin([origin[0], origin[1], slice_z])
-            self.update_plot()
-
-    def update_plane_visibility(self, plane_visible):
-        if plane_visible:
-            if self.plane_actor is None:
-                origin = self.box.grid_coords['x'].value.ptp() / 2, self.box.grid_coords['y'].value.ptp() / 2
-                slice_z = float(self.slice_z_input.text())
-                self.plane_actor = self.add_plane_widget(self.on_plane_moved, normal='z',
-                                                         origin=(origin[0], origin[1], slice_z), normal_rotation=False)
-            else:
-                self.plane_actor.On()
-        else:
-            if self.plane_actor is not None:
-                self.plane_actor.Off()
-
-    def on_plane_moved(self, normal, origin):
-        self.slice_z_input.setText(f"{origin[2]:.2f}")
-        self.update_plane()
-
-    def toggle_plane_visibility(self, state):
-        self.plane_visible = state == Qt.Checked
-        self.update_plot()
-
-    def send_streamlines(self):
-        print("Sending streamlines to gxbox...")
-        if self.parent is not None and self.streamlines_actor is not None:
-            streamlines = self.grid.streamlines(vectors='vectors', source_center=(
-                float(self.center_x_input.text()), float(self.center_y_input.text()),
-                float(self.center_z_input.text())),
-                                                source_radius=float(self.radius_input.text()),
-                                                n_points=int(self.n_points_input.text()), integration_direction='both',
-                                                max_time=5000, progress_bar=True)
-            if streamlines.n_lines > 0:
-
-                self.parent.plot_fieldlines(self.extract_streamlines(streamlines))
-
-    def extract_streamlines(self, streamlines):
-        lines = []
-        n_lines = streamlines.lines.shape[0]
-        i = 0
-        while i < n_lines:
-            num_points = streamlines.lines[i]
-            start_idx = streamlines.lines[i + 1]
-            end_idx = start_idx + num_points
-            line = streamlines.points[start_idx:end_idx]
-            lines.append(line)
-            i += num_points + 1
-        return lines
-
-
+## todo add chrom mask to the tool
 class Box:
     """
     Represents a 3D box in solar or observer coordinates defined by its origin, center, dimensions, and resolution.
@@ -499,15 +87,17 @@ class Box:
         Initializes the Box instance with origin, dimensions, and computes the corners and edges.
 
         :param box_center: SkyCoord, the origin point of the box in a given coordinate frame.
-        :param box_dims: u.Quantity, the dimensions of the box (x, y, z) in specified units. x and y are in the solar frame, z is the height above the solar surface.
+        :param box_dims: u.Quantity, the dimensions of the box (x, y, z) in pixel units. x and y are in the solar frame, z is the height above the solar surface.
         '''
         self._frame_obs = frame_obs
         with Helioprojective.assume_spherical_screen(frame_obs.observer):
             self._origin = box_origin
             self._center = box_center
-        self._dims = box_dims
+        print(f'box_dims: {box_dims}, box_res: {box_res}')
+        self._dims = box_dims / u.pix * box_res
         self._res = box_res
-        self._dims_pix = np.int_(np.round(self._dims / self._res.to(self._dims.unit)))
+        self._dims_pix = np.int_(box_dims.value)
+        print(f'box_dims_pix: {self._dims_pix}, box_res: {self._res}', '_dims:', self._dims)
         # Generate corner points based on the dimensions
         self.corners = list(itertools.product(self._dims[0] / 2 * [-1, 1],
                                               self._dims[1] / 2 * [-1, 1],
@@ -520,7 +110,7 @@ class Box:
         self._bottom_edges = None
         self._non_bottom_edges = None
         self._calculate_edge_types()  # Categorize edges upon initialization
-        self.b3dtype = ['lfff', 'nlfff']
+        self.b3dtype = ['pot', 'nlfff']
         self.b3d = {b3dtype: None for b3dtype in self.b3dtype}
 
     @property
@@ -578,7 +168,8 @@ class Box:
         #                                         scale=scale, observatory=self._origin.observer, projection_code='CEA')
         bottom_cea_header = make_fitswcs_header(shape, origin,
                                                 scale=scale, projection_code='CEA')
-        bottom_cea_header['OBSRVTRY'] = str(origin.observer)
+        # bottom_cea_header['OBSRVTRY'] = str(origin.observer)
+        bottom_cea_header['OBSRVTRY'] = 'None'
         return bottom_cea_header
 
     def _calculate_edge_types(self):
@@ -726,9 +317,35 @@ class Box:
         """
         return self._dims
 
+    @property
+    def box_view_up(self):
+        """
+        Retrieves an edge from the bottom edges where the x and z coordinates of both points are the same.
+
+        :return: The edge with the same x and z coordinates.
+        :rtype: `~astropy.coordinates.SkyCoord` or None
+        """
+        for edge in self.bottom_edges:
+            if np.allclose(edge.x[0], edge.x[1]) and np.allclose(edge.z[0], edge.z[1]):
+                return edge
+        return None
+
+    @property
+    def box_norm_direction(self):
+        """
+        Retrieves an edge from the bottom edges where the x and z coordinates of both points are the same.
+
+        :return: The edge with the same x and z coordinates.
+        :rtype: `~astropy.coordinates.SkyCoord` or None
+        """
+        for edge in self.non_bottom_edges:
+            if np.allclose(edge.x[0], edge.x[1]) and np.allclose(edge.y[0], edge.y[1]):
+                return edge
+        return None
+
 
 class GxBox(QMainWindow):
-    def __init__(self, time, observer, box_orig, box_dims=u.Quantity([100, 100, 100]) * u.Mm,
+    def __init__(self, time, observer, box_orig, box_dims=u.Quantity([100, 100, 100]) * u.pix,
                  box_res=1.4 * u.Mm, pad_frac=0.25, data_dir=DOWNLOAD_DIR, gxmodel_dir=GXMODEL_DIR, external_box=None):
         """
         Main application window for visualizing and interacting with solar data in a 3D box.
@@ -739,7 +356,7 @@ class GxBox(QMainWindow):
         :type observer: `~astropy.coordinates.SkyCoord`
         :param box_orig: The origin of the box (center of the box bottom).
         :type box_orig: `~astropy.coordinates.SkyCoord`
-        :param box_dims: Dimensions of the box in heliocentric coordinates, defaults to 100x100x100 Mm.
+        :param box_dims: Dimensions of the box in pixels (x, y, z) in the specified units. x and y are in the hpc frame, z is the height above the solar surface.
         :type box_dims: `~astropy.units.Quantity`
         :param box_res: Spatial resolution of the box, defaults to 1.4 Mm.
         :type box_res: `~astropy.units.Quantity`
@@ -778,7 +395,7 @@ class GxBox(QMainWindow):
         >>> time = Time('2024-05-09T17:12:00')
         >>> observer = SkyCoord(0 * u.deg, 0 * u.deg, obstime=time, frame='heliographic_carrington')
         >>> box_orig = SkyCoord(450 * u.arcsec, -256 * u.arcsec, obstime=time, observer="earth", frame='helioprojective')
-        >>> box_dims = u.Quantity([100, 100, 100], u.Mm)
+        >>> box_dims = u.Quantity([100, 100, 100], u.pix)
         >>> box_res = 1.4 * u.Mm
         >>> gxbox = GxBox(time, observer, box_orig, box_dims, box_res)
         >>> gxbox.show()
@@ -787,12 +404,13 @@ class GxBox(QMainWindow):
         super(GxBox, self).__init__()
         self.time = time
         self.observer = observer
-        self.box_dimensions = box_dims
+        self.box_dims = box_dims
         self.box_res = box_res
         self.pad_frac = pad_frac
         ## this is the origin of the box, i.e., the center of the box bottom
         self.box_origin = box_orig
         self.sdofitsfiles = None
+        print('observer:', self.box_origin)
         self.frame_hcc = Heliocentric(observer=self.box_origin, obstime=self.time)
         self.frame_obs = Helioprojective(observer=self.observer, obstime=self.time)
         self.frame_hgs = HeliographicStonyhurst(obstime=self.time)
@@ -800,9 +418,19 @@ class GxBox(QMainWindow):
         self.edge_coords = []
         self.axes = None
         self.fig = None
+        self.axes_world_coords = None
+        self.axes_world_coords_init = None
         self.init_map_context_name = '171'
         self.init_map_bottom_name = 'field'
         self.external_box = external_box
+        self.fieldlines_coords = []
+        self.fieldlines_line_collection = []  # Initialize an empty list to store LineCollections
+        self.fieldlines_show_status = True  # Initial status of the fieldlines visibility
+        self.map_context_im = None
+        self.map_bottom_im = None
+        self.pot_res = None
+
+        box_dimensions = box_dims / u.pix * box_res
 
         ## this is a dummy map. it should be replaced by a real map from inputs.
         self.instrument_map = self.make_dummy_map(self.box_origin.transform_to(self.frame_obs))
@@ -810,12 +438,12 @@ class GxBox(QMainWindow):
         box_center = box_orig.transform_to(self.frame_hcc)
         box_center = SkyCoord(x=box_center.x,
                               y=box_center.y,
-                              z=box_center.z + box_dims[2] / 2,
+                              z=box_center.z + box_dimensions[2] / 2,
                               frame=box_center.frame)
         ## this is the center of the box
         self.box_center = box_center
 
-        self.box = Box(self.frame_obs, self.box_origin, self.box_center, self.box_dimensions, self.box_res)
+        self.box = Box(self.frame_obs, self.box_origin, self.box_center, self.box_dims, self.box_res)
         self.box_bounds = self.box.bounds_coords
         self.bottom_wcs_header = self.box.bottom_cea_header
 
@@ -834,17 +462,41 @@ class GxBox(QMainWindow):
         self.bottom_wcs_header['rsun_ref'] = self.map_context.meta['rsun_ref']
         self.sdomaps[self.init_map_bottom_name] = self.loadmap(self.init_map_bottom_name)
 
+        # print(self.bottom_wcs_header)
         self.map_bottom = self.sdomaps[self.init_map_bottom_name].reproject_to(self.bottom_wcs_header,
                                                                                algorithm="adaptive",
                                                                                roundtrip_coords=False)
 
         self.init_ui()
 
+    def box_norm_direction(self):
+        cartesian_coords = self.box_origin.transform_to(
+            Heliocentric(observer=self.observer, obstime=self.time)).cartesian.xyz.value
+        normal_vector = cartesian_coords / np.linalg.norm(cartesian_coords)
+        return normal_vector
+
+    # def box_norm_direction(self):
+    #     cartesian_coords = np.diff(self.box.box_norm_direction.transform_to(Heliocentric(observer=self.observer, obstime=self.time)).cartesian.xyz).value
+    #     normal_vector = np.squeeze(cartesian_coords / np.linalg.norm(cartesian_coords))
+    #     normal_vector = normal_vector[1]/abs(normal_vector[1])*normal_vector
+    #     return normal_vector
+
+    def box_view_up(self):
+        cartesian_coords = np.diff(self.box.box_view_up.transform_to(
+            Heliocentric(observer=self.observer, obstime=self.time)).cartesian.xyz).value
+        normal_vector = np.squeeze(cartesian_coords / np.linalg.norm(cartesian_coords))
+        normal_vector = normal_vector[1] / abs(normal_vector[1]) * normal_vector
+        return normal_vector
+
     def load_gxbox(self, boxfile):
-        with open(boxfile, 'rb') as f:
-            gxboxdata = pickle.load(f)
-            for b3dtype in self.box.b3dtype:
-                self.box.b3d[b3dtype] = gxboxdata['b3d'][b3dtype] if b3dtype in gxboxdata['b3d'].keys() else None
+        if os.path.basename(boxfile).endswith('.gxbox'):
+            with open(boxfile, 'rb') as f:
+                gxboxdata = pickle.load(f)
+                for b3dtype in self.box.b3dtype:
+                    self.box.b3d[b3dtype] = gxboxdata['b3d'][b3dtype] if b3dtype in gxboxdata['b3d'].keys() else None
+        elif os.path.basename(boxfile).endswith('.h5'):
+            self.box.b3d = read_b3d_h5(boxfile)
+        print(self.box.b3d.keys())
 
     @property
     def avaliable_maps(self):
@@ -892,6 +544,7 @@ class GxBox(QMainWindow):
         if mapname in self.sdomaps.keys():
             return self.sdomaps[mapname]
 
+        print(f'fov_coords: {fov_coords}')
         loaded_map = Map(self.sdofitsfiles[mapname])
         fov_coords = self.corr_fov_coords(loaded_map, fov_coords)
         loaded_map = loaded_map.submap(fov_coords[0], top_right=fov_coords[1])
@@ -929,9 +582,12 @@ class GxBox(QMainWindow):
             self._load_hmi_b_seg_maps(mapname, fov_coords)
 
         if mapname in HMI_B_PRODUCTS:
+            if mapname in self.sdomaps.keys():
+                return self.sdomaps[mapname]
             for key in HMI_B_SEGMENTS:
                 if key not in self.sdomaps.keys():
                     self.sdomaps[key] = self._load_hmi_b_seg_maps(key, fov_coords)
+
             map_bp, map_bt, map_br = hmi_b2ptr(self.sdomaps['field'], self.sdomaps['inclination'],
                                                self.sdomaps['azimuth'])
             self.sdomaps['bp'] = map_bp
@@ -964,141 +620,187 @@ class GxBox(QMainWindow):
         """
         Initializes the user interface for the GxBox application.
         """
-        self.setWindowTitle('GxBox Map Viewer')
-        # self.setGeometry(100, 100, 800, 600)
-        # Create a central widget
-        central_widget = QWidget(self)
-        self.setCentralWidget(central_widget)
-
-        # Layout
-        main_layout = QVBoxLayout(central_widget)
-
-        # Horizontal layout for dropdowns and labels
-        dropdown_layout = QHBoxLayout()
-
-        # Dropdown for bottom map selection
-        self.map_bottom_selector = QComboBox()
-        self.map_bottom_selector.addItems(list(self.avaliable_maps))
-        self.map_bottom_selector.setCurrentIndex(self.avaliable_maps.index(self.init_map_bottom_name))
-        self.map_bottom_selector_label = QLabel("Select Bottom Map:")
-        dropdown_layout.addWidget(self.map_bottom_selector_label)
-        dropdown_layout.addWidget(self.map_bottom_selector)
-
-        # Dropdown for context map selection
-        self.map_context_selector = QComboBox()
-        self.map_context_selector.addItems(list(self.avaliable_maps))
-        self.map_context_selector.setCurrentIndex(self.avaliable_maps.index(self.init_map_context_name))
-        self.map_context_selector_label = QLabel("Select Context Map:")
-        dropdown_layout.addWidget(self.map_context_selector_label)
-        dropdown_layout.addWidget(self.map_context_selector)
-
-        # Dropdown for 3D magnetic model selection
-        self.b3d_model_selector = QComboBox()
-        self.b3d_model_selector.addItems(self.box.b3dtype)
-        self.b3d_model_selector.setCurrentIndex(0)
-        self.b3d_model_selector_label = QLabel("Select 3D Mag. Model:")
-        dropdown_layout.addWidget(self.b3d_model_selector_label)
-        dropdown_layout.addWidget(self.b3d_model_selector)
-
-        # Add the visualize button
-        self.visualize_button = QPushButton("3D viewer")
-        self.visualize_button.clicked.connect(self.visualize_3d_magnetic_field)
-        dropdown_layout.addWidget(self.visualize_button)
-
-        main_layout.addLayout(dropdown_layout)
-
-        # Connect dropdowns to their respective handlers
-        self.map_bottom_selector.currentTextChanged.connect(self.update_bottom_map)
-        self.map_context_selector.currentTextChanged.connect(self.update_context_map)
-
-        if self.external_box is not None:
-            if os.path.exists(self.external_box):
-                self.load_gxbox(self.external_box)
-        if self.box.b3d is {}:
-            maglib_lff = mf_lfff()
-            maglib_lff.set_field(self.map_bottom.data)
-            self.box.b3d['lfff'] = maglib_lff.lfff_cube(self.box.dims_pix[-1].value)
-
-        ## todo add external box import. using boundary map to update box input at pyampp..
-        # import time
-        #
-        # start_time = time.time()
-        # maglib_nlfff = MagFieldWrapper(nlfff_libpath)
-        # dr = (self.box_res.to(u.m)).value
-        # maglib_nlfff.load_cube_vars(self.box.b3d['lfff']['bx'], self.box.b3d['lfff']['by'],
-        #                                                     self.box.b3d['lfff']['bz'], dr)
-        # self.box.b3d['nlfff'] = maglib_nlfff.NLFFF()
-        # end_time = time.time()
-        #
-        # print(f"The block of code took {end_time - start_time} seconds to run.")
-
-        # from streamtracer import StreamTracer, VectorGrid
-        #
-        # bx = self.box.b3d_lfff['bx'].swapaxes(0, 1)
-        # by = self.box.b3d_lfff['by'].swapaxes(0, 1)
-        # bz = self.box.b3d_lfff['bz'].swapaxes(0, 1)
-        # vector_field = np.stack([bx, by, bz], axis=-1).astype(np.float64)
-        # grid = VectorGrid(vector_field, grid_coords=[self.box.grid_coords['x'].value,
-        #                                              self.box.grid_coords['y'].value,
-        #                                              self.box.grid_coords['z'].value])
-        # step_size = 0.1  # grid space = 1
-        # max_steps = 10000
-        # tracer = StreamTracer(max_steps=max_steps, step_size=step_size)
-        #
-        # x = np.linspace(-50, 50, 10)
-        # y = np.linspace(-30, 30, 10)
-        # z = 696.5
-        # xx, yy = np.meshgrid(x, y)
-        #
-        #
-        # xx_final = np.hstack([xx.ravel()])
-        # yy_final = np.hstack([yy.ravel()])
-        # # Combine x, y, and z coordinates for seed points
-        # seed_points = np.vstack([xx_final.ravel(), yy_final.ravel(), np.full_like(xx_final.ravel(), z)]).T
-        #
-        #
-        # tracer.trace(seeds=seed_points, grid=grid, direction=0)
-        # flines = tracer.xs
-
-        # # Visual inspection of 3D field lines
-        # fig_3d = plt.figure()
-        # ax_3d = fig_3d.add_subplot(111, projection='3d')
-        # for seed_point, fline in zip(seed_points, flines):
-        #     color = next(ax_3d._get_lines.prop_cycler)['color']
-        #     # ax_3d.plot(seed_point[0], seed_point[1], seed_point[2], 'o', color=color)
-        #     ax_3d.plot(fline[:, 0], fline[:, 1], fline[:, 2], '-', color=color)
-        # ax_3d.set_xlabel('X')
-        # ax_3d.set_ylabel('Y')
-        # ax_3d.set_zlabel('Z')
-        # ax_3d.set_title('3D Field Lines')
+        uic.loadUi(Path(__file__).parent / "UI" / "gxbox.ui", self)
 
         # Matplotlib Figure
-        self.fig = plt.Figure()
+        self.fig = plt.Figure(figsize=(9, 6))
         self.canvas = FigureCanvas(self.fig)
-        main_layout.addWidget(self.canvas)
+        self.canvasLayout.addWidget(self.canvas)
 
         # Add Matplotlib Navigation Toolbar
         self.toolbar = NavigationToolbar(self.canvas, self)
-        main_layout.addWidget(self.toolbar)
+        self.canvasLayout.addWidget(self.toolbar)
+
+        # self.controlLayout.SetFixedSize(300)
+
+        self.mapBottomSelector.addItems(list(self.avaliable_maps))
+        self.mapBottomSelector.setCurrentIndex(self.avaliable_maps.index(self.init_map_bottom_name))
+        self.mapBottomSelector.currentTextChanged.connect(self.update_bottom_map)
+
+        self.mapContextSelector.addItems(list(self.avaliable_maps))
+        self.mapContextSelector.setCurrentIndex(self.avaliable_maps.index(self.init_map_context_name))
+        self.mapContextSelector.currentTextChanged.connect(self.update_context_map)
+
+        self.visualizeButton.setToolTip("Visualize the 3D magnetic field.")
+        self.visualizeButton.clicked.connect(self.visualize_3d_magnetic_field)
+
+        self.toggleFieldlinesButton.setToolTip("Toggle the visibility of the field lines.")
+        self.toggleFieldlinesButton.clicked.connect(self.toggle_fieldlines_visibility)
+        self.clearFieldlinesButton.setToolTip("Clear the field lines.")
+        self.clearFieldlinesButton.clicked.connect(self.clear_fieldlines)
+        self.saveFieldlinesButton.setToolTip("Save the field lines to a file.")
+        self.saveFieldlinesButton.clicked.connect(
+            lambda: self.save_fieldlines(f'fieldlines_{self.time.to_datetime().strftime("%Y%m%dT%H%M%S")}.pkl'))
+
+        self.b3dModelSelector.addItems(self.box.b3dtype)
+        self.b3dModelSelector.setCurrentIndex(0)
+
+        self.bminClipCheckbox.setChecked(False)
+        self.bmaxClipCheckbox.setChecked(False)
+
+        self.cmapSelector.addItems(sorted(list(mplcmaps)))  # List all available colormaps
+        self.cmapSelector.setCurrentText("viridis")  # Set a default colormap
+        # self.cmapClipCheckbox.setChecked(False)
+
+        if self.external_box is not None:
+            if os.path.isfile(self.external_box):
+                self.load_gxbox(self.external_box)
 
         self.update_plot()
 
+        print(self.map_context.dimensions)
         map_context_aspect_ratio = (self.map_context.dimensions[1] / self.map_context.dimensions[0]).value
-        window_width = 800
+        window_width = 900
         window_height = int(window_width * map_context_aspect_ratio)
 
         # Adjust for padding, toolbar, and potential high DPI scaling
-        window_width += 0  # Adjust based on your UI needs
-        window_height += 150  # Includes space for toolbar and dropdowns
+        window_width += 200  # Adjust based on your UI needs
+        window_height += 0  # Includes space for toolbar and dropdowns
 
         self.setGeometry(100, 100, int(window_width), int(window_height))
+        self.splitter.setSizes([900, 200])
+
+    def calc_potential_field(self):
+        import time
+        print(f'Starting potential field computation...')
+        t0 = time.time()
+        if self.mapBottomSelector.currentText() != 'br':
+            self.mapBottomSelector.setCurrentIndex(self.avaliable_maps.index('br'))
+        maglib_lff = MagFieldLinFFF()
+        bnddata = self.map_bottom.data
+        bnddata[np.isnan(bnddata)] = 0.0
+
+        maglib_lff.set_field(bnddata)
+        ## the axis order in res is y, x, z. so we need to swap the first two axes, so that the order becomes x, y, z.
+        self.pot_res = maglib_lff.LFFF_cube(nz=self.box.dims_pix[-1], alpha=0.0)
+        print(f'Time taken to compute potential field solution: {time.time() - t0:.1f} seconds')
+        self.box.b3d['pot'] = {}
+        self.box.b3d['pot']['bx'] = self.pot_res['by'].swapaxes(0, 1)
+        self.box.b3d['pot']['by'] = self.pot_res['bx'].swapaxes(0, 1)
+        self.box.b3d['pot']['bz'] = self.pot_res['bz'].swapaxes(0, 1)
+
+    def calc_nlfff(self):
+        import time
+        from pyampp.util.compute import cutout2box
+        from pyampp.gx_chromo.combo_model import combo_model
+
+        self.box.b3d['nlfff'] = {}
+        if self.box.b3d['pot'] is None:
+            self.calc_potential_field()
+        bx_lff, by_lff, bz_lff = [self.box.b3d['pot'][k].swapaxes(0, 1) for k in ("by", "bx", "bz")]
+        # replace bottom boundary of lff solution with initial boundary conditions
+        bvect_bottom = {}
+        bvect_bottom['bz'] = self.sdomaps['br'] if 'br' in self.sdomaps.keys() else self.loadmap('br')
+        bvect_bottom['bx'] = -self.sdomaps['bt'] if 'bt' in self.sdomaps.keys() else -self.loadmap('bt')
+        bvect_bottom['by'] = self.sdomaps['bp'] if 'bp' in self.sdomaps.keys() else self.loadmap('bp')
+
+        self.bvect_bottom = {}
+        for k in bvect_bottom.keys():
+            self.bvect_bottom[k] = bvect_bottom[k].reproject_to(self.bottom_wcs_header, algorithm="adaptive",
+                                                                roundtrip_coords=False)
+
+        self.bvect_bottom_data = {}
+        for k in bvect_bottom.keys():
+            self.bvect_bottom_data[k] = self.bvect_bottom[k].data
+            self.bvect_bottom_data[k][np.isnan(self.bvect_bottom_data[k])] = 0.0
+        bx_lff[:, :, 0] = self.bvect_bottom_data['bx']
+        by_lff[:, :, 0] = self.bvect_bottom_data['by']
+        bz_lff[:, :, 0] = self.bvect_bottom_data['bz']
+
+        print(f'Starting NLFFF computation...')
+        t0 = time.time()
+        maglib = MagFieldProcessor()
+        if self.pot_res is None:
+            self.pot_res['bx'] = self.box.b3d['pot']['by'].swapaxes(0, 1)
+            self.pot_res['by'] = self.box.b3d['pot']['bx'].swapaxes(0, 1)
+            self.pot_res['bz'] = self.box.b3d['pot']['bz'].swapaxes(0, 1)
+        maglib.load_cube_vars(self.pot_res)
+
+        res_nlf = maglib.NLFFF()
+        print(f'Time taken to compute NLFFF solution: {time.time() - t0:.1f} seconds')
+
+        bx_nlff, by_nlff, bz_nlff = [res_nlf[k].swapaxes(0, 1) for k in ("by", "bx", "bz")]
+        self.box.b3d['nlfff']['bx'] = bx_nlff
+        self.box.b3d['nlfff']['by'] = by_nlff
+        self.box.b3d['nlfff']['bz'] = bz_nlff
+
+        ## TODO -------------------
+        t1  = time.time()
+        print("Calculating field lines")
+        lines = maglib.lines(seeds=None)
+
+        def reproj(bottom_map):
+            return bottom_map.reproject_to(self.bottom_wcs_header, algorithm="adaptive",
+                                                                roundtrip_coords=False)
+        base_bz = reproj(self.loadmap("magnetogram"))
+        base_ic = reproj(self.loadmap("continuum"))
+
+        header_field = self.sdomaps["field"].wcs.to_header()
+        field_frame = self.sdomaps["field"].center.heliographic_carrington.frame
+        lon, lat = field_frame.lon.value, field_frame.lat.value
+
+        obs_time = self.box._frame_obs.obstime
+        dsun_obs = header_field["DSUN_OBS"]
+        header = {"lon": lon, "lat": lat, "dsun_obs": dsun_obs, "obs_time": str(obs_time.iso)}
+
+        obs_dr = self.box._res.to(u.km) / (696000 * u.km)
+        dr3 = [obs_dr.value, obs_dr.value, obs_dr.value]
+
+        chromo_box = combo_model(self.box.b3d['nlfff'], dr3, base_bz.data.T, base_ic.data.T)
+        chromo_box["avfield"] = lines["av_field"]
+        chromo_box["physlength"] = lines["phys_length"] * dr3[0]
+        chromo_box["status"] = lines["voxel_status"]
+        self.box.b3d["chromo"] = chromo_box
+        print(f"Time taken to compute chromosphere model: {time.time() - t1:.1f} seconds")
+
+    def calc_chromo_model(self):
+        pass
+
 
     def visualize_3d_magnetic_field(self):
         """
         Launches the MagneticFieldVisualizer to visualize the 3D magnetic field data.
         """
 
-        self.visualizer = MagneticFieldVisualizer(self.box, self)
+        box_norm_direction = self.box_norm_direction()
+        box_view_up = self.box_view_up()
+        b3dtype = self.b3dModelSelector.currentText()
+        # print(f'type of self.box.b3d is {type(self.box.b3d)}')
+        # print(f'value of self.box.b3d is {self.box.b3d}')
+        # if b3dtype == 'pot':
+        if b3dtype == 'nlfff' and self.box.b3d['nlfff'] is not None:
+            print(f'Using existing nlfff solution...')
+        else:
+            if b3dtype == 'pot':
+                if self.box.b3d['pot'] is None:
+                    self.calc_potential_field()
+                else:
+                    print(f'Using existing potential field solution...')
+            elif b3dtype == 'nlfff':
+                self.calc_nlfff()
+
+        self.visualizer = MagFieldViewer(self.box, parent=self, box_norm_direction=box_norm_direction,
+                                         box_view_up=box_view_up, time=self.time, b3dtype=b3dtype)
         self.visualizer.show()
 
     def update_bottom_map(self, map_name):
@@ -1108,10 +810,18 @@ class GxBox(QMainWindow):
         :param map_name: Name of the map to be updated.
         :type map_name: str
         """
+        if self.map_bottom_im is not None:
+            self.map_bottom_im.remove()
         map_bottom = self.sdomaps[map_name] if map_name in self.sdomaps.keys() else self.loadmap(map_name)
         self.map_bottom = map_bottom.reproject_to(self.bottom_wcs_header, algorithm="adaptive",
                                                   roundtrip_coords=False)
-        self.update_plot()
+
+        self.box._dims_pix[0] = self.map_bottom.data.shape[1]
+        self.box._dims_pix[1] = self.map_bottom.data.shape[0]
+
+        self.map_bottom_im = self.map_bottom.plot(axes=self.axes, autoalign=True)
+        # self.update_plot()
+        self.canvas.draw()
 
     def update_context_map(self, map_name):
         """
@@ -1120,54 +830,250 @@ class GxBox(QMainWindow):
         :param map_name: Name of the map to be updated.
         :type map_name: str
         """
+        if self.map_context_im is not None:
+            self.map_context_im.remove()
+        if map_name in HMI_B_SEGMENTS + HMI_B_PRODUCTS + ['magnetogram', 'continuum']:
+            map_context_prev = self.map_context
         self.map_context = self.sdomaps[map_name] if map_name in self.sdomaps.keys() else self.loadmap(map_name)
-        self.update_plot()
+        if map_name in HMI_B_SEGMENTS + HMI_B_PRODUCTS + ['magnetogram', 'continuum']:
+            self.map_context = self.map_context.rotate(order=3)
+            self.map_context = self.map_context.reproject_to(map_context_prev.wcs)
+        # else:
+        self.map_context_im = self.map_context.plot(axes=self.axes)
+        self.canvas.draw()
 
-    def update_plot(self):
+    @property
+    def get_axes_world_coords(self):
+        # Get pixel bounds
+        pixel_coords_x = self.axes.get_xlim()
+        pixel_coords_y = self.axes.get_ylim()
+
+        # Convert pixel bounds to world coordinates
+        world_coords = self.map_context.wcs.pixel_to_world(pixel_coords_x, pixel_coords_y)
+
+        return world_coords
+
+    def get_axes_pixel_coords(self, coords_world=None):
+        if coords_world is None:
+            coords_world = self.get_axes_world_coords
+        world_coords = SkyCoord(Tx=coords_world.Tx, Ty=coords_world.Ty, frame=self.map_context.coordinate_frame)
+        pixel_coords_x, pixel_coords_y = self.map_context.wcs.world_to_pixel(world_coords)
+        return pixel_coords_x, pixel_coords_y
+
+    # def toggle_cmap_clip(self):
+    #     """
+    #     Toggles the clipping of the colormap.
+    #     """
+    #     if self.cmap_clip_checkbox.isChecked():
+    #         self.bmaxClipCheckbox.setChecked(True)
+    #         self.bminClipCheckbox.setChecked(True)
+    #     else:
+    #         self.bmaxClipCheckbox.setChecked(False)
+    #         self.bminClipCheckbox.setChecked(False)
+
+    def toggle_fieldlines_visibility(self):
+        """
+        Toggles the visibility of the fieldlines from the plot.
+        """
+        self.fieldlines_show_status = not self.fieldlines_show_status
+        print("Toggling fieldlines visibility: ", self.fieldlines_show_status)
+
+        if len(self.fieldlines_line_collection) == 0:
+            return
+
+        for lc in self.fieldlines_line_collection:
+            lc.set_visible(self.fieldlines_show_status)
+
+        if self.fieldlines_show_status:
+            self.toggleFieldlinesButton.setText("Hide")
+        else:
+            self.toggleFieldlinesButton.setText("Show")
+
+        self.canvas.draw()
+
+    def clear_fieldlines(self):
+        """
+        Clears the fieldlines from the plot.
+        """
+        if len(self.fieldlines_line_collection) == 0:
+            return
+
+        while self.fieldlines_line_collection:
+            lc = self.fieldlines_line_collection.pop()
+            lc.remove()  # Remove the LineCollection from the axes
+        self.canvas.draw()
+
+    def update_plot(self, show_bound_box=True, show_box_outline=True):
         """
         Updates the plot with the current data and settings.
         """
+        if self.axes is not None:
+            self.axes_world_coords = self.get_axes_world_coords
         self.fig.clear()
         self.axes = self.fig.add_subplot(projection=self.map_context)
+        self.axes.set_facecolor('black')
         ax = self.axes
-        self.map_context.plot(axes=ax)
+        self.map_context_im = self.map_context.plot(axes=ax)
         self.map_context.draw_grid(axes=ax, color='w', lw=0.5)
         self.map_context.draw_limb(axes=ax, color='w', lw=1.0)
+
         # for edge in self.simbox.bottom_edges:
         #     ax.plot_coord(edge, color='r', ls='-', marker='', lw=1.0)
         # for edge in self.simbox.non_bottom_edges:
         #     ax.plot_coord(edge, color='r', ls='--', marker='', lw=0.5)
-        for edge in self.box.bottom_edges:
-            ax.plot_coord(edge, color='tab:red', ls='--', marker='', lw=1.0)
-        for edge in self.box.non_bottom_edges:
-            ax.plot_coord(edge, color='tab:red', ls='-', marker='', lw=1.0)
+        if show_box_outline:
+            for edge in self.box.bottom_edges:
+                ax.plot_coord(edge, color='tab:red', ls='--', marker='', lw=1.0)
+            for edge in self.box.non_bottom_edges:
+                ax.plot_coord(edge, color='tab:red', ls='-', marker='', lw=1.0)
         # self.map_context.draw_quadrangle(self.map_bottom.bottom_left_coord, axes=ax,
         #                                  width=self.map_bottom.top_right_coord.lon - self.map_bottom.bottom_left_coord.lon,
         #                                  height=self.map_bottom.top_right_coord.lat - self.map_bottom.bottom_left_coord.lat,
         #                                  edgecolor='tab:red', linestyle='--', linewidth=0.5)
         # ax.plot_coord(self.box_center, color='r', marker='+')
         # ax.plot_coord(self.box_origin, mec='r', mfc='none', marker='o')
-        self.map_context.draw_quadrangle(
-            self.box.bounds_coords,
-            axes=ax,
-            edgecolor="tab:blue",
-            linestyle="--",
-            linewidth=0.5,
-        )
-        self.map_bottom.plot(axes=ax, autoalign=True)
+        if show_bound_box:
+            self.map_context.draw_quadrangle(
+                self.box.bounds_coords,
+                axes=ax,
+                edgecolor="tab:blue",
+                linestyle="--",
+                linewidth=0.5,
+            )
+        self.map_bottom_im = self.map_bottom.plot(axes=ax, autoalign=True)
         ax.set_title(ax.get_title(), pad=45)
+        if self.axes_world_coords_init is None:
+            self.axes_world_coords_init = self.get_axes_world_coords
+        if self.axes_world_coords is not None:
+            axes_pixel_coords = self.get_axes_pixel_coords()
+            ax.set_xlim(axes_pixel_coords[0])
+            ax.set_ylim(axes_pixel_coords[1])
         self.fig.tight_layout()
         # Refresh canvas
         self.canvas.draw()
 
-    def plot_fieldlines(self, coords_hcc):
+    def extract_streamlines(self, streamlines):
+        """
+        Extracts individual streamlines from the streamlines data.
+
+        :param streamlines: pyvista.PolyData
+            The streamlines data.
+        :return: list of numpy.ndarray
+            A list of individual streamlines.
+        """
+        lines = []
+        fields = []
+        n_lines = streamlines.lines.shape[0]
+        i = 0
+        while i < n_lines:
+            num_points = streamlines.lines[i]
+            start_idx = streamlines.lines[i + 1]
+            end_idx = start_idx + num_points
+            line = streamlines.points[start_idx:end_idx]
+            lines.append(line)
+            bx = streamlines['bx'][start_idx:end_idx]
+            by = streamlines['by'][start_idx:end_idx]
+            bz = streamlines['bz'][start_idx:end_idx]
+            magnitude = np.sqrt(bx ** 2 + by ** 2 + bz ** 2)
+
+            fields.append({'bx': bx, 'by': by, 'bz': bz, 'magnitude': magnitude})
+            i += num_points + 1
+        return lines, fields
+
+    def plot_fieldlines(self, streamlines, z_base=0.0):
+        """
+        Plots the extracted fieldlines with colorization based on their magnitude.
+
+        :param streamlines: pyvista.PolyData
+            The streamlines data.
+        """
+        self.flines = {'coords_hcc': [], 'fields': [], 'frame_obs': self.frame_obs}
+
+        from matplotlib.collections import LineCollection
+
         ax = self.axes
-        for coord in coords_hcc:
-            # Convert the streamline coordinates to the gxbox frame_obs
-            coord_hcc= SkyCoord(x=coord[:, 0] * u.Mm, y=coord[:, 1] * u.Mm, z=coord[:, 2] * u.Mm, frame=self.frame_hcc)
-            coord_hpc = coord_hcc.transform_to(self.frame_obs)
-            ax.plot_coord(coord_hpc, '-', lw=0.5)
+
+        # Fetch Bmin and Bmax values from input fields
+        try:
+            bmin = float(self.bminInput.text())
+            bmax = float(self.bmaxInput.text())
+        except ValueError:
+            bmin = 0
+            bmax = 1000
+
+        # Normalize the magnitude values for colormap
+
+        cmap = plt.get_cmap(self.cmapSelector.currentText())
+        # Check if bounds input box is empty
+        bounds_text = self.cmapDiscreteBoundsInput.text()
+        if bounds_text:
+            bounds = list(map(float, bounds_text.split(',')))
+            norm = mcolors.BoundaryNorm(bounds, cmap.N)
+        else:
+            norm = mcolors.Normalize(vmin=bmin, vmax=bmax)
+
+        for streamlines_subset in streamlines:
+            coords_hcc = []
+
+            coords, fields = self.extract_streamlines(streamlines_subset)
+            for coord, field in zip(coords, fields):
+                # Convert the streamline coordinates to the gxbox frame_obs
+                coord_hcc = SkyCoord(x=coord[:, 0] * u.Mm, y=coord[:, 1] * u.Mm, z=(coord[:, 2] + z_base) * u.Mm,
+                                     frame=self.frame_hcc)
+                coords_hcc.append(coord_hcc)
+                coord_hpc = coord_hcc.transform_to(self.frame_obs)
+                # ax.plot_coord(coord_hpc, '-', c='tab:blue', lw=0.3, alpha=0.5)
+                xpix, ypix = self.map_context.world_to_pixel(coord_hpc)
+                x = xpix.value
+                y = ypix.value
+                magnitude = field['magnitude']
+                segments = [((x[i], y[i]), (x[i + 1], y[i + 1])) for i in range(len(x) - 1)]
+                colors = [cmap(norm(value)) for value in magnitude]  # Colormap for each segment
+
+                if self.bminClipCheckbox.isChecked() or self.bmaxClipCheckbox.isChecked():
+                    bmin = 0.0
+                    bmax = 5e6  ## an unrealistic large B field value for solar corona
+                    if self.bminClipCheckbox.isChecked():
+                        bmin = float(self.bminInput.text())
+                    if self.bmaxClipCheckbox.isChecked():
+                        bmax = float(self.bmaxInput.text())
+                    mask = np.logical_and(magnitude >= bmin, magnitude <= bmax)
+                    colors = np.array(colors)[mask]
+                    segments = np.array(segments)[mask[:-1]]
+                # if self.cmap_clip_checkbox.isChecked():
+                #     bmin = float(self.bminInput.text())
+                #     bmax = float(self.bmaxInput.text())
+                #     mask = np.logical_and(magnitude >= bmin, magnitude <= bmax)
+                #     colors = np.array(colors)[mask]
+                #     segments = np.array(segments)[mask[:-1]]
+                lc = LineCollection(segments, colors=colors, linewidths=float(self.LineWidthInput.text()))
+                lc.set_alpha(float(self.LineAlphaInput.text()))
+                ax.add_collection(lc)
+                self.fieldlines_line_collection.append(lc)
+                if not self.fieldlines_show_status:
+                    lc.set_visible(False)
+            self.flines['coords_hcc'].append(coords_hcc)
+            self.flines['fields'].append(fields)
         self.canvas.draw()
+
+    def save_fieldlines(self, default_filename='fieldlines.pkl'):
+        """
+        Saves the fieldlines data to a file. Prompts the user to select a directory and input a filename.
+
+        :param default_filename: str
+            The default name of the file to save the fieldlines data.
+        """
+        # Open a file dialog to select directory and input filename
+        options = QFileDialog.Options()
+        options |= QFileDialog.DontUseNativeDialog
+        filename, _ = QFileDialog.getSaveFileName(self, "Save Field Lines", default_filename, "Pickle Files (*.pkl)",
+                                                  options=options)
+
+        # Save the fieldlines if a valid filename is provided
+        if filename:
+            with open(filename, 'wb') as f:
+                pickle.dump(self.flines, f)
+            print(f"Field lines saved to {filename}")
 
     def plot(self):
         """
@@ -1191,129 +1097,203 @@ class GxBox(QMainWindow):
         pass
 
 
-def main():
+def _validate_frame(
+        hpc: bool,
+        hgc: bool,
+        hgs: bool,
+        coords: list[float],
+        observation_time: Time,
+        observer_coord: SkyCoord,
+) -> SkyCoord:
     """
-    Main function to run the GxBox application.
+    Determine the box origin based on which frame flag is set.
+    Exactly one of hpc, hgc, or hgs must be True.
+    """
+    if hpc + hgc + hgs != 1:
+        raise typer.BadParameter("Exactly one coordinate frame must be specified: use either --hpc, --hgc, or --hgs.")
 
-    This function sets up the argument parser, processes the input arguments, and starts the GxBox application.
+    rsun = 696 * u.Mm  # Solar radius in Mm
 
-    Example
-    -------
-    To run the GxBox application from the command line, use the following command:
+    if hpc:
+        return SkyCoord(
+            coords[0] * u.arcsec,
+            coords[1] * u.arcsec,
+            obstime=observation_time,
+            observer=observer_coord,
+            rsun=rsun,
+            frame="helioprojective",
+        )
+    elif hgc:
+        return SkyCoord(
+            lon=coords[0] * u.deg,
+            lat=coords[1] * u.deg,
+            obstime=observation_time,
+            radius=rsun,
+            observer=observer_coord,
+            frame="heliographic_carrington",
+        )
+    else:  # hgs
+        return SkyCoord(
+            lon=coords[0] * u.deg,
+            lat=coords[1] * u.deg,
+            obstime=observation_time,
+            radius=rsun,
+            observer=observer_coord,
+            frame="heliographic_stonyhurst",
+        )
 
+
+@app.command()
+def main(
+        time: str = typer.Option(
+            ...,
+            "--time",
+            help='Observation time in ISO format, e.g., "2024-05-12T00:00:00".'
+        ),
+        coords: Tuple[float, float] = typer.Option(
+            ...,
+            "--coords",
+            help="Two floats: [x, y] (arcsec if HPC, degrees if HGC or HGS). Example: 0.0 0.0",
+        ),
+        hpc: bool = typer.Option(
+            False,
+            "--hpc",
+            help="Use Helioprojective coordinates."
+        ),
+        hgc: bool = typer.Option(
+            False,
+            "--hgc",
+            help="Use Heliographic Carrington coordinates."
+        ),
+        hgs: bool = typer.Option(
+            False,
+            "--hgs",
+            help="Use Heliographic Stonyhurst coordinates."
+        ),
+        box_dims: Tuple[int, int, int] = typer.Option(
+            (100, 100, 100),
+            "--box-dims",
+            help="Three ints: box dimensions [nx, ny, nz] in pixels. Example: 100 100 100"
+        ),
+        box_res: float = typer.Option(
+            1.4,
+            "--box-res",
+            help="Box resolution in Mm per pixel."
+        ),
+        observer: Optional[str] = typer.Option(
+            "Earth",
+            "--observer",
+            help="Observer location (e.g., 'earth' or a named object)."
+        ),
+        pad_frac: float = typer.Option(
+            0.25,
+            "--pad-frac",
+            help="Fractional padding applied to each side of the box (decimal)."
+        ),
+        data_dir: str = typer.Option(
+            DOWNLOAD_DIR,
+            "--data-dir",
+            help="Directory for storing downloaded data."
+        ),
+        gxmodel_dir: str = typer.Option(
+            GXMODEL_DIR,
+            "--gxmodel-dir",
+            help="Directory for storing model outputs."
+        ),
+        external_box: str = typer.Option(
+            os.path.abspath(os.getcwd()),
+            "--external-box",
+            help="Path to an external box file."
+        ),
+        interactive: bool = typer.Option(
+            False,
+            "--interactive",
+            help="Enable interactive mode (drops into pdb after launching)."
+        ),
+):
+    """
+    Launch the GxBox application with the specified parameters.
+
+    :param time: Observation time in ISO format (e.g., "2024-05-12T00:00:00").
+    :type time: str
+    :param coords: Two floats representing [x, y] (arcsec if HPC, degrees if HGC or HGS). Example: 0.0 0.0
+    :type coords: Tuple[float, float]
+    :param hpc: Use Helioprojective coordinates, defaults to False
+    :type hpc: bool, optional
+    :param hgc: Use Heliographic Carrington coordinates, defaults to False
+    :type hgc: bool, optional
+    :param hgs: Use Heliographic Stonyhurst coordinates, defaults to False
+    :type hgs: bool, optional
+    :param box_dims: Three integers [nx, ny, nz] specifying box dimensions in pixels. Example: 100 100 100
+                     Defaults to (100, 100, 100).
+    :type box_dims: Tuple[int, int, int], optional
+    :param box_res: Box resolution in Mm per pixel, defaults to 1.4
+    :type box_res: float, optional
+    :param observer: Observer location (e.g., 'Earth' or a named object), defaults to "Earth"
+    :type observer: str, optional
+    :param pad_frac: Fractional padding applied to each side of the box (decimal), defaults to 0.25
+    :type pad_frac: float, optional
+    :param data_dir: Directory for storing downloaded data, defaults to DOWNLOAD_DIR
+    :type data_dir: str, optional
+    :param gxmodel_dir: Directory for storing model outputs, defaults to GXMODEL_DIR
+    :type gxmodel_dir: str, optional
+    :param external_box: Path to an external box file, defaults to current working directory
+    :type external_box: str, optional
+    :param interactive: Enable interactive mode (drops into pdb after launching), defaults to False
+    :type interactive: bool, optional
+    :raises typer.BadParameter: If none or multiple coordinate frame flags (--hpc, --hgc, --hgs) are provided
+    :return: None
+    :rtype: NoneType
+
+    Example:
+    --------
     .. code-block:: bash
 
-        python pyAMPP/pyampp/gxboxox_factory.py --time 2014-11-01T16:40:00 --coords -632 -135 --hpc --box_dims 64 64 64 --box_res 1.400 --pad_frac 0.25
+      gxbox \
+        --time "2022-03-30T17:22:37" \
+        --coords 34.44988566346035 14.26110705696788 \
+        --hgs \
+        --box-dims 360 180 200 \
+        --box-res 0.729 \
+        --pad-frac 0.25 \
+        --data-dir /path/to/download_dir \
+        --gxmodel-dir /path/to/gx_models_dir
     """
-    ## todo From Viktor: I advice you to switch from argparse to fire library. It can make it easy to create API for classes and functions and change it
-    parser = argparse.ArgumentParser(description="Run GxBox with specified parameters.")
-    parser.add_argument('--time', required=True, help='Observation time in ISO format, e.g., "2024-05-12T00:00:00"')
-    parser.add_argument('--coords', nargs=2, type=float, required=True,
-                        help='Center coordinates [x, y] in arcsec if HPC or deg if HGC or HGS')
-    parser.add_argument('--hpc', action='store_true', help='Use Helioprojective coordinates (default)')
-    parser.add_argument('--hgc', action='store_true', help='Use Heliographic Carrington coordinates')
-    parser.add_argument('--hgs', action='store_true', help='Use Heliographic Stonyhurst coordinates')
-    parser.add_argument('--box_dims', nargs=3, type=int, default=[64, 64, 64],
-                        help='Box dimensions in pixels as three integers [dx, dy, dz]')
-    parser.add_argument('--box_res', type=float, default=1.4, help='Box resolution in Mm per pixel')
-    parser.add_argument('--observer', help='Observer location, default is Earth')
-    parser.add_argument('--pad_frac', type=float, default=0.25,
-                        help='Fractional padding applied to each side of the box, expressed as a decimal')
-    parser.add_argument('--data_dir', default=DOWNLOAD_DIR, help='Directory for storing data')
-    parser.add_argument('--gxmodel_dir', default=GXMODEL_DIR, help='Directory for storing model outputs')
-    parser.add_argument('--external_box', default=os.path.abspath(os.getcwd()),
-                        help='Path to external box file (optional)')
-    parser.add_argument('--interactive', action='store_true',
-                        help='Enable interactive mode with access to memory and additional tools.')
 
-    args = parser.parse_args()
+    observation_time = Time(time)
 
-    # Processing arguments
-    time = Time(args.time)
-    coords = args.coords
-    box_dims = u.Quantity(args.box_dims, u.pix)
-    box_res = args.box_res * u.Mm
+    # Determine observer location
+    observer_coord = get_earth(observation_time) if observer.lower() == "earth" else SkyCoord.from_name(observer)
 
-    observer = get_earth(time) if not args.observer else SkyCoord.from_name(args.observer)
+    # Validate and compute box origin
+    box_origin = _validate_frame(hpc, hgc, hgs, coords, observation_time, observer_coord)
 
-    if args.hpc:
-        box_origin = SkyCoord(coords[0] * u.arcsec, coords[1] * u.arcsec, obstime=time, observer=observer,
-                              rsun=696 * u.Mm, frame='helioprojective')
-    elif args.hgc:
-        box_origin = SkyCoord(lon=coords[0] * u.deg, lat=coords[1] * u.deg, obstime=time,
-                              radius=696 * u.Mm,
-                              frame='heliographic_carrington')
-    elif args.hgs:
-        box_origin = SkyCoord(lon=coords[0] * u.deg, lat=coords[1] * u.deg, obstime=time,
-                              radius=696 * u.Mm,
-                              frame='heliographic_stonyhurst')
-    else:
-        raise ValueError("Coordinate frame not specified or unknown.")
+    # Convert box dimensions and resolution to astropy Quantities
+    dims = u.Quantity(box_dims, u.pix)
+    resolution = box_res * u.Mm
 
-    # print(f"box_origin: {box_origin}")
-    # print(f"box_origin.observer: {box_origin.observer}")
-    # print(f"observer: {observer}")
-
-    box_dimensions = box_dims / u.pix * box_res
-    pad_frac = args.pad_frac
-    data_dir = args.data_dir
-    gxmodel_dir = args.gxmodel_dir
-    external_box = args.external_box
-
-    # Running the application
-    app = QApplication([])
-    gxbox = GxBox(time, observer, box_origin, box_dimensions, box_res, pad_frac=pad_frac, data_dir=data_dir,
-                  gxmodel_dir=gxmodel_dir, external_box=external_box)
+    # Instantiate Qt application and GxBox
+    app_instance = QApplication([])
+    gxbox = GxBox(
+        observation_time,
+        observer_coord,
+        box_origin,
+        dims,
+        resolution,
+        pad_frac=pad_frac,
+        data_dir=data_dir,
+        gxmodel_dir=gxmodel_dir,
+        external_box=external_box,
+    )
     gxbox.show()
 
-    if args.interactive:
-        # Start an interactive IPython session for more advanced debugging and exploration
-        import IPython
-        import matplotlib.pyplot as plt
-        IPython.embed()
-        # # Start the IPython interactive session in a separate thread to avoid blocking the Qt event loop
-        # import threading
-        # def interactive_shell(gxbox):
-        #     IPython.embed(user_ns={'gxbox': gxbox})
-        #
-        # thread = threading.Thread(target=interactive_shell, args=(gxbox,))
-        # thread.start()
-    app.exec_()
+    if interactive:
+        import pdb
+
+        pdb.set_trace()
+
+    app_instance.exec_()
 
 
-if __name__ == '__main__':
-    main()
-    # import astropy.time
-    # import sunpy.sun.constants
-    # from astropy.coordinates import SkyCoord
-    # from sunpy.coordinates import Heliocentric, Helioprojective, get_earth
-    # import astropy.units as u
-    # from pyampp.gxbox.gxbox_factory import GxBox
-    #
-    # # time = astropy.time.Time('2024-05-09T17:12:00')
-    # # box_origin = SkyCoord(450 * u.arcsec, -256 * u.arcsec, distance,obstime=time, rsun = 696*u.Mm, observer="earth", frame='helioprojective')
-    # # box_dimensions = u.Quantity([200, 200, 200]) * u.Mm
-    #
-    # time = astropy.time.Time('2014-11-01T16:40:00')
-    # distance = sun.earth_distance(time)
-    # box_origin = SkyCoord(lon=30 * u.deg, lat=20 * u.deg,
-    #                       obstime=time,
-    #                       radius=696 * u.Mm,
-    #                       frame='heliographic_carrington')
-    # ## dots source
-    # # box_origin = SkyCoord(-475 * u.arcsec, -330 * u.arcsec, distance,obstime=time, rsun = 696*u.Mm, observer="earth", frame='helioprojective')
-    # ## flare AR
-    # box_origin = SkyCoord(-632 * u.arcsec, -135 * u.arcsec, obstime=time, rsun=696 * u.Mm, observer="earth",
-    #                       frame='helioprojective')
-    # box_dimensions = u.Quantity([150, 150, 100]) * u.Mm
-    #
-    # box_res = 0.6 * u.Mm
-    # box_res = 1.4 * u.Mm
-    # # box_dimensions = u.Quantity([128, 128, 128]) * u.Mm * 1.4
-    # box_dimensions = u.Quantity([64, 64, 64]) * u.Mm * 1.4
-    # observer = get_earth(time)
-    #
-    # app = QApplication(sys.argv)
-    # gxbox = GxBox(time, observer, box_origin, box_dimensions, box_res)
-    # gxbox.show()
-    # sys.exit(app.exec_())
+if __name__ == "__main__":
+    app()
